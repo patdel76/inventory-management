@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
@@ -13,6 +14,9 @@ QUARTER_MAP = {
     'Q3-2025': ['2025-07', '2025-08', '2025-09'],
     'Q4-2025': ['2025-10', '2025-11', '2025-12']
 }
+
+# Fixed lead time for restocking orders submitted from the Restocking tab
+RESTOCK_LEAD_TIME_DAYS = 7
 
 def filter_by_month(items: list, month: Optional[str]) -> list:
     """Filter items by month/quarter based on order_date field"""
@@ -119,6 +123,26 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockRecommendation(BaseModel):
+    sku: str
+    item_name: str
+    current_demand: int
+    forecasted_demand: int
+    quantity: int
+    unit_cost: float
+    line_total: float
+    warehouse: str
+    category: str
+
+class RestockOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+
+class CreateRestockOrderRequest(BaseModel):
+    items: List[RestockOrderItem]
 
 # API endpoints
 @app.get("/")
@@ -303,6 +327,81 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations", response_model=List[RestockRecommendation])
+def get_restocking_recommendations(budget: float):
+    """Recommend items to restock within a budget.
+
+    Walk demand_forecasts sorted by (forecasted - current) desc. For each item
+    with a positive gap, join unit_cost/warehouse/category from inventory_items
+    by SKU. Include the full gap if it fits remaining budget; otherwise skip and
+    try smaller items further down the list.
+    """
+    if budget < 0:
+        raise HTTPException(status_code=400, detail="budget must be non-negative")
+
+    inventory_by_sku = {item["sku"]: item for item in inventory_items}
+    forecasts_sorted = sorted(
+        demand_forecasts,
+        key=lambda f: f["forecasted_demand"] - f["current_demand"],
+        reverse=True,
+    )
+
+    remaining = budget
+    results = []
+    for f in forecasts_sorted:
+        gap = f["forecasted_demand"] - f["current_demand"]
+        if gap <= 0:
+            continue
+        inv = inventory_by_sku.get(f["item_sku"])
+        if not inv:
+            continue
+        line_total = round(gap * inv["unit_cost"], 2)
+        if line_total > remaining:
+            continue
+        results.append({
+            "sku": f["item_sku"],
+            "item_name": f["item_name"],
+            "current_demand": f["current_demand"],
+            "forecasted_demand": f["forecasted_demand"],
+            "quantity": gap,
+            "unit_cost": inv["unit_cost"],
+            "line_total": line_total,
+            "warehouse": inv["warehouse"],
+            "category": inv["category"],
+        })
+        remaining -= line_total
+    return results
+
+@app.post("/api/orders", response_model=Order, status_code=201)
+def create_restocking_order(req: CreateRestockOrderRequest):
+    """Submit a restocking order. In-memory only — discarded on server restart."""
+    if not req.items:
+        raise HTTPException(status_code=400, detail="items must not be empty")
+
+    now = datetime.now(timezone.utc)
+    expected = now + timedelta(days=RESTOCK_LEAD_TIME_DAYS)
+    new_id = str(max((int(o["id"]) for o in orders if o["id"].isdigit()), default=0) + 1)
+    order_number = f"ORD-{now.year}-{int(new_id):04d}"
+    total_value = round(sum(i.quantity * i.unit_price for i in req.items), 2)
+
+    inventory_by_sku = {item["sku"]: item for item in inventory_items}
+    first_inv = inventory_by_sku.get(req.items[0].sku)
+
+    new_order = {
+        "id": new_id,
+        "order_number": order_number,
+        "customer": "Internal Restocking",
+        "items": [i.model_dump() for i in req.items],
+        "status": "Submitted",
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": expected.strftime("%Y-%m-%dT%H:%M:%S"),
+        "total_value": total_value,
+        "warehouse": first_inv["warehouse"] if first_inv else None,
+        "category": first_inv["category"] if first_inv else None,
+    }
+    orders.append(new_order)
+    return new_order
 
 if __name__ == "__main__":
     import uvicorn
